@@ -181,7 +181,8 @@ def test_make_mcp_mounts_the_provider_next_to_the_taiga_tools():
     taiga_tools._register_mcp_tools(plain)
     taiga_names = {t.name for t in _run(plain.list_tools())}
     names = {t.name for t in _run(make_mcp().list_tools())}
-    assert names == taiga_names | MODEL_FACING
+    # make_mcp also mounts the MCP-only delete tool (langchain_taiga.delete_entity).
+    assert names == taiga_names | MODEL_FACING | {"delete_entity_by_ref_tool"}
 
 
 def test_make_mcp_works_without_the_apps_extra(monkeypatch):

@@ -90,6 +90,11 @@ def make_mcp(
 
     _register_mcp_tools(mcp_instance)
 
+    # Delete with a confirmation dialog: MCP-only, see langchain_taiga.delete_entity.
+    from langchain_taiga import delete_entity
+
+    delete_entity.mount(mcp_instance)
+
     # In-chat drop zone, only with the ``[apps]`` extra (prefab-ui) installed.
     try:
         file_upload = importlib.import_module("langchain_taiga.file_upload")
