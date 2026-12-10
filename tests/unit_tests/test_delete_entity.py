@@ -24,6 +24,8 @@ class _Entity(SimpleNamespace):
             children=[],
             attachments=[SimpleNamespace(name="a.png")],
             endpoint="tasks",
+            status=11,
+            assigned_to=20,
             delete_error=None,
             delete_status=204,
         )
@@ -334,3 +336,28 @@ def test_a_failed_snapshot_deletes_nothing(env):
 def test_an_unknown_type_or_project_is_refused(env):
     assert _call(entity_type="wiki")["code"] == 400
     assert _call(project="nope")["code"] == 404
+
+
+@pytest.mark.parametrize(
+    "summary, value",
+    [
+        ("_status_summary", {"name": "Unknown", "is_closed": None}),
+        ("_assignee_summary", {"id": 20, "username": None}),
+    ],
+)
+def test_an_unresolved_status_or_assignee_fails_the_snapshot(
+    env, monkeypatch, summary, value
+):
+    """The fallback lookups answer "Unknown" / no username when they fail: the only
+    copy left must not lose the status or the assignee."""
+    monkeypatch.setattr(taiga_tools, summary, lambda *args: value)
+    out = _accept()
+    assert out["code"] == 502
+    assert env.entity.deleted_calls == []
+
+
+def test_an_unassigned_entity_still_deletes(env, monkeypatch):
+    env.entity.assigned_to = None
+    monkeypatch.setattr(taiga_tools, "_assignee_summary", lambda entity: None)
+    out = _accept()
+    assert out["deleted"] is True and out["snapshot"]["assigned_to"] is None

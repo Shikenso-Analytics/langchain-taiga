@@ -67,6 +67,15 @@ def _snapshot(project_slug: str, norm_type: str, entity: Any) -> dict:
     """What is about to be deleted, so the transcript keeps the only copy left."""
     status = taiga_tools._status_summary(project_slug, norm_type, entity) or {}
     assignee = taiga_tools._assignee_summary(entity) or {}
+    # Both helpers fall back to a lookup that answers "Unknown" / no username when it
+    # fails; the only copy left must not lose them, an unassigned entity is fine.
+    if getattr(entity, "status", None) is not None and status.get("name") in (
+        None,
+        "Unknown",
+    ):
+        raise ValueError("the status could not be resolved")
+    if getattr(entity, "assigned_to", None) and not assignee.get("username"):
+        raise ValueError("the assignee could not be resolved")
     history = taiga_tools.fetch_history(entity, norm_type) or []
     comments = [
         {
