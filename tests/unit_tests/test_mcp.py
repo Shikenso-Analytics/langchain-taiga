@@ -51,7 +51,34 @@ EXPECTED_TOOL_NAMES = frozenset(
 # (``langchain_taiga.file_upload``, the ``[apps]`` extra). They are fastmcp's,
 # not LangChain tools, so the Toolkit does not carry them.
 FILE_UPLOAD_TOOL_NAMES = frozenset({"file_manager", "list_files", "read_file"})
-EXPECTED_MCP_TOOL_NAMES = EXPECTED_TOOL_NAMES | FILE_UPLOAD_TOOL_NAMES
+# The delete tool asks the person through an MCP dialog
+# (``langchain_taiga.delete_entity``), a channel a LangChain caller lacks, so it is
+# MCP-only as well.
+DELETE_TOOL_NAMES = frozenset({"delete_entity_by_ref_tool"})
+EXPECTED_MCP_TOOL_NAMES = (
+    EXPECTED_TOOL_NAMES | FILE_UPLOAD_TOOL_NAMES | DELETE_TOOL_NAMES
+)
+
+
+@pytest.mark.asyncio
+async def test_the_delete_tool_is_destructive_threaded_and_documented():
+    """Taiga calls block, so it runs in a worker thread like every tool; clients learn
+    it destroys data; the request Context stays out of the schema; every parameter is
+    described."""
+    tool = (await _tool_map(mcp))["delete_entity_by_ref_tool"]
+    assert tool.run_in_thread is True
+    assert tool.annotations.destructive_hint is True
+    properties = tool.parameters["properties"]
+    assert "ctx" not in properties
+    assert set(properties) == {
+        "project_slug",
+        "entity_ref",
+        "entity_type",
+        "expected_version",
+        "compact",
+    }
+    undocumented = [n for n, spec in properties.items() if not spec.get("description")]
+    assert undocumented == []
 
 
 @pytest.fixture(autouse=True)
