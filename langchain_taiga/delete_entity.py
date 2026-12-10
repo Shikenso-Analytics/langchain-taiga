@@ -84,28 +84,36 @@ def _snapshot(project_slug: str, norm_type: str, entity: Any) -> dict:
         "tags": taiga_tools._normalize_tag_names(getattr(entity, "tags", None)),
         "watchers": list(getattr(entity, "watchers", None) or []),
         "comments": comments,
-        "attachments": [
-            getattr(a, "name", None) for a in entity.list_attachments() or []
-        ],
+        "attachments": _attachment_names(entity),
     }
+
+
+def _attachment_names(entity: Any) -> list:
+    # python-taiga parses an error object (a 5xx it does not raise for) into
+    # nameless entries: a missing name fails the snapshot instead of hiding a file.
+    names = [getattr(a, "name", None) for a in entity.list_attachments() or []]
+    if not all(isinstance(name, str) for name in names):
+        raise ValueError("the attachment list came back without names")
+    return names
 
 
 def _delete_and_check(project: Any, norm_type: str, entity_ref: int, entity: Any):
     """Send the DELETE and find out whether it happened: ``(deleted, error)``.
 
-    Taiga's answer alone is not trustworthy here: python-taiga raises only for
-    400-500, so a gateway 502-504 comes back as an ordinary response, and a dropped
-    connection becomes a 400 "Network error!" whether or not the request reached
-    Taiga. Anything but a 2xx is therefore checked by reading the entity again: gone
-    means deleted (True), still there means not (False), an unreadable answer means
-    unknown (None).
+    Only Taiga's own 204 counts as done. python-taiga raises only for 400-500, so a
+    gateway 502-504 comes back as an ordinary response; requests follows a redirect
+    to whatever 200 page it ends on; and a dropped connection becomes a 400 "Network
+    error!" whether or not the request reached Taiga. Anything else is checked by
+    reading the entity again: gone means deleted (True); still there means not
+    deleted (False) only when Taiga itself refused with a 4xx, because a timed-out
+    DELETE can still commit after the re-read; everything else is unknown (None).
     """
     try:
         response = entity.requester.delete(
             "/{endpoint}/{id}", endpoint=entity.endpoint, id=entity.id
         )
         status = getattr(response, "status_code", None)
-        if isinstance(status, int) and 200 <= status < 300:
+        if status == 204:
             return True, None
         error: Exception = TaigaRestException(
             f"/{entity.endpoint}/{entity.id}",
@@ -119,7 +127,16 @@ def _delete_and_check(project: Any, norm_type: str, entity_ref: int, entity: Any
         still_there = taiga_tools.fetch_entity(project, norm_type, entity_ref)
     except Exception:
         return None, error
-    return still_there is None, error
+    if still_there is None:
+        return True, error
+    status = getattr(error, "status_code", None)
+    refused = (
+        isinstance(error, TaigaRestException)
+        and str(error) != taiga_tools._TAIGA_NETWORK_ERROR
+        and isinstance(status, int)
+        and 400 <= status < 500
+    )
+    return (False if refused else None), error
 
 
 def delete_entity(
@@ -266,7 +283,7 @@ def delete_entity(
     if deleted is None:
         return output.error(
             f"Could not tell whether {label} #{entity_ref} was deleted (Taiga "
-            f"answered: {error}; reading it again failed). The snapshot is its "
+            f"answered: {error}). Check it before retrying; the snapshot is its "
             "content in case it was.",
             502,
             compact=compact,

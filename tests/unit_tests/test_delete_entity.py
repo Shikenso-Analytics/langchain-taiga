@@ -270,13 +270,32 @@ def test_taiga_refusing_the_delete_keeps_its_code(env):
     assert "snapshot" not in out
 
 
-def test_a_gateway_error_is_not_reported_as_deleted(env):
-    """python-taiga raises nothing for 502-504: a 503 must not read as success."""
-    env.entity.delete_status = 503
+@pytest.mark.parametrize("status", [503, 200])
+def test_an_unclear_answer_with_the_entity_still_there_keeps_the_snapshot(env, status):
+    """python-taiga raises nothing for 502-504, and requests follows a redirect to a
+    200 page: neither is Taiga's 204, and the delete may still land, so the answer is
+    'unknown' with the snapshot, never success and never a dropped copy."""
+    env.entity.delete_status = status
     out = _accept()
-    assert out["deleted"] is False
+    assert out["deleted"] is None
     assert out["code"] == 502
-    assert "snapshot" not in out
+    assert out["snapshot"]["subject"] == "Old task"
+
+
+def test_a_timeout_with_the_entity_still_visible_keeps_the_snapshot(env):
+    """The re-read can run before a timed-out DELETE commits."""
+    env.entity.delete_error = TaigaRestException("u", 400, "Network error!", "DELETE")
+    out = _accept()
+    assert out["deleted"] is None
+    assert out["snapshot"]["subject"] == "Old task"
+
+
+def test_attachments_without_a_name_fail_the_snapshot(env):
+    """python-taiga parses an error object as a list of nameless attachments."""
+    env.entity.attachments = [object()]
+    out = _accept()
+    assert out["code"] == 502
+    assert env.entity.deleted_calls == []
 
 
 def test_a_gateway_error_after_the_delete_went_through_reports_deleted(env):
