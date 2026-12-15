@@ -98,3 +98,25 @@ def test_antigravity_dcr_round_trip():
             assert resp.status_code == 201, resp.text
             assert resp.json()["redirect_uris"] == [redirect_uri]
             assert "client_secret" not in resp.json()
+
+
+def test_antigravity_dcr_rejects_non_canonical_callbacks():
+    app, _ = build_remote_app()
+    with TestClient(app, raise_server_exceptions=False) as client:
+        for bad_uri in (
+            "https://antigravity.google/docs/mcp/",
+            "https://antigravity.google.com:8443/oauth/callback",
+            "https://antigravity.google/oauth-callback?state=evil",
+            "https://user@antigravity.google/oauth-callback",
+        ):
+            resp = client.post(
+                "/register",
+                json={
+                    "token_endpoint_auth_method": "none",
+                    "redirect_uris": [bad_uri],
+                    "client_name": "Google Antigravity",
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                },
+            )
+            assert resp.status_code >= 400, (bad_uri, resp.status_code, resp.text)

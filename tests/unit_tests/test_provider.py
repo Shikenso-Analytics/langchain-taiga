@@ -186,6 +186,14 @@ async def test_register_client_accepts_antigravity_redirect_uris(fresh_store):
     for bad_uri in (
         "http://antigravity.google/oauth-callback",
         "http://antigravity.google.com/oauth/callback",
+        "https://antigravity.google/docs/mcp/",
+        "https://antigravity.google/oauth-callback/extra",
+        "https://antigravity.google.com/oauth-callback",
+        "https://antigravity.google.com:8443/oauth/callback",
+        "https://antigravity.google:8443/oauth-callback",
+        "https://antigravity.google/oauth-callback?state=evil",
+        "https://antigravity.google/oauth-callback#frag",
+        "https://user@antigravity.google/oauth-callback",
         "https://evil.antigravity.google/oauth-callback",
         "https://antigravity.google.evil.com/oauth-callback",
         "https://antigravity.google@evil.com/oauth-callback",
@@ -199,6 +207,32 @@ async def test_register_client_accepts_antigravity_redirect_uris(fresh_store):
                     token_endpoint_auth_method="none",
                 )
             )
+
+
+@pytest.mark.asyncio
+async def test_custom_allowed_redirect_targets_does_not_inherit_exact_defaults(
+    fresh_store,
+):
+    """Passing a custom ``allowed_redirect_targets`` must not implicitly retain
+    ``DEFAULT_ALLOWED_EXACT_REDIRECT_URIS``."""
+    from langchain_taiga.auth.provider import TaigaOAuthProvider
+    from langchain_taiga.auth.taiga_client import TaigaClient
+
+    provider = TaigaOAuthProvider(
+        store=fresh_store,
+        taiga_client=TaigaClient(api_url="https://taiga.example.test"),
+        issuer_url="https://taiga.example.com/mcp",
+        allowed_redirect_targets=(("http", "localhost", None),),
+    )
+    with pytest.raises(ValueError, match="Redirect URI not allowed"):
+        await provider.register_client(
+            _make_client_info(
+                redirect_uris=["https://antigravity.google/oauth-callback"],
+                client_id="ag_blocked",
+                client_name="Google Antigravity",
+                token_endpoint_auth_method="none",
+            )
+        )
 
 
 @pytest.mark.asyncio
