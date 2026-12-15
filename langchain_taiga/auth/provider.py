@@ -233,23 +233,40 @@ class TaigaOAuthProvider(OAuthProvider):
     # ---- Allowlist ------------------------------------------------------
 
     @staticmethod
-    def _matches_exact_redirect_uri(uri: str, allowed_uri: str) -> bool:
+    def _effective_port(parsed) -> Optional[int]:
+        port = parsed.port
+        if port is not None:
+            return port
+        if parsed.scheme == "https":
+            return 443
+        if parsed.scheme == "http":
+            return 80
+        return None
+
+    @classmethod
+    def _matches_exact_redirect_uri(cls, uri: str, allowed_uri: str) -> bool:
         parsed = urlparse(uri)
         expected = urlparse(allowed_uri)
-        if parsed.username is not None or parsed.password is not None:
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or expected.username is not None
+            or expected.password is not None
+        ):
             return False
         try:
-            if parsed.port is not None:
-                return False
+            parsed_port = cls._effective_port(parsed)
+            expected_port = cls._effective_port(expected)
         except ValueError:
             return False
         return (
             parsed.scheme == expected.scheme
             and (parsed.hostname or "").lower() == (expected.hostname or "").lower()
+            and parsed_port == expected_port
             and parsed.path == expected.path
-            and parsed.params == ""
-            and parsed.query == ""
-            and parsed.fragment == ""
+            and parsed.params == expected.params
+            and parsed.query == expected.query
+            and parsed.fragment == expected.fragment
         )
 
     def _validate_redirect_uri(self, uri: str) -> None:

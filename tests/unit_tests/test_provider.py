@@ -236,6 +236,64 @@ async def test_custom_allowed_redirect_targets_does_not_inherit_exact_defaults(
 
 
 @pytest.mark.asyncio
+async def test_custom_exact_redirect_uri_compares_port_and_query(fresh_store):
+    """Custom ``allowed_exact_redirect_uris`` must match configured port and
+    query exactly rather than silently authorizing the default-port or
+    queryless origin."""
+    from langchain_taiga.auth.provider import TaigaOAuthProvider
+    from langchain_taiga.auth.taiga_client import TaigaClient
+
+    provider = TaigaOAuthProvider(
+        store=fresh_store,
+        taiga_client=TaigaClient(api_url="https://taiga.example.test"),
+        issuer_url="https://taiga.example.com/mcp",
+        allowed_redirect_targets=(),
+        allowed_exact_redirect_uris=(
+            "https://client.example:8443/callback",
+            "https://client.example/callback?mode=pkce",
+        ),
+    )
+
+    ok_port = await provider.register_client(
+        _make_client_info(
+            redirect_uris=["https://client.example:8443/callback"],
+            client_id="custom_port",
+            client_name="Custom Port",
+            token_endpoint_auth_method="none",
+        )
+    )
+    ok_query = await provider.register_client(
+        _make_client_info(
+            redirect_uris=["https://client.example/callback?mode=pkce"],
+            client_id="custom_query",
+            client_name="Custom Query",
+            token_endpoint_auth_method="none",
+        )
+    )
+    assert [str(u) for u in ok_port.redirect_uris] == [
+        "https://client.example:8443/callback"
+    ]
+    assert [str(u) for u in ok_query.redirect_uris] == [
+        "https://client.example/callback?mode=pkce"
+    ]
+
+    for bad_uri in (
+        "https://client.example/callback",
+        "https://client.example:9443/callback",
+        "https://client.example/callback?mode=other",
+    ):
+        with pytest.raises(ValueError, match="Redirect URI not allowed"):
+            await provider.register_client(
+                _make_client_info(
+                    redirect_uris=[bad_uri],
+                    client_id="custom_bad",
+                    client_name="Bad",
+                    token_endpoint_auth_method="none",
+                )
+            )
+
+
+@pytest.mark.asyncio
 async def test_get_client_returns_none_for_unknown(fresh_store):
     """Anthropic requires HTTP 400 invalid_client — provider returns None and
     FastMCP renders the error so claude.ai re-DCRs."""
