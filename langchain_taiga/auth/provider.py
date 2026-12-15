@@ -102,6 +102,15 @@ class TaigaOAuthProvider(OAuthProvider):
         ("http", "127.0.0.1", None),   # IPv4 loopback alias
     )
 
+    # Exact canonical callback URLs (no alternate paths, explicit ports,
+    # userinfo, queries, or fragments). Google Antigravity documents exactly
+    # these two redirect URIs across local surfaces (App, CLI, IDE) and
+    # Remote Agents.
+    DEFAULT_ALLOWED_EXACT_REDIRECT_URIS: Tuple[str, ...] = (
+        "https://antigravity.google/oauth-callback",
+        "https://antigravity.google.com/oauth/callback",
+    )
+
     def __init__(
         self,
         *,
@@ -111,6 +120,7 @@ class TaigaOAuthProvider(OAuthProvider):
         allowed_redirect_targets: Optional[
             Tuple[Tuple[str, str, Optional[int]], ...]
         ] = None,
+        allowed_exact_redirect_uris: Optional[Tuple[str, ...]] = None,
     ):
         # FastMCP convention (verified post-Phase 0):
         #
@@ -161,6 +171,12 @@ class TaigaOAuthProvider(OAuthProvider):
             if allowed_redirect_targets is not None
             else self.DEFAULT_ALLOWED_REDIRECT_TARGETS
         )
+        if allowed_exact_redirect_uris is not None:
+            self._allowed_exact_redirect_uris = allowed_exact_redirect_uris
+        elif allowed_redirect_targets is None:
+            self._allowed_exact_redirect_uris = self.DEFAULT_ALLOWED_EXACT_REDIRECT_URIS
+        else:
+            self._allowed_exact_redirect_uris = ()
         # In-memory pending-authorize state. Stays per-instance even when
         # the rest of the store moves to an external backend — different
         # scope (request-bound) than persistent OAuth state.
@@ -216,6 +232,43 @@ class TaigaOAuthProvider(OAuthProvider):
 
     # ---- Allowlist ------------------------------------------------------
 
+    @staticmethod
+    def _effective_port(parsed) -> Optional[int]:
+        port = parsed.port
+        if port is not None:
+            return port
+        if parsed.scheme == "https":
+            return 443
+        if parsed.scheme == "http":
+            return 80
+        return None
+
+    @classmethod
+    def _matches_exact_redirect_uri(cls, uri: str, allowed_uri: str) -> bool:
+        parsed = urlparse(uri)
+        expected = urlparse(allowed_uri)
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or expected.username is not None
+            or expected.password is not None
+        ):
+            return False
+        try:
+            parsed_port = cls._effective_port(parsed)
+            expected_port = cls._effective_port(expected)
+        except ValueError:
+            return False
+        return (
+            parsed.scheme == expected.scheme
+            and (parsed.hostname or "").lower() == (expected.hostname or "").lower()
+            and parsed_port == expected_port
+            and parsed.path == expected.path
+            and parsed.params == expected.params
+            and parsed.query == expected.query
+            and parsed.fragment == expected.fragment
+        )
+
     def _validate_redirect_uri(self, uri: str) -> None:
         """Strict-parse the redirect URI; compare scheme + hostname + port.
 
@@ -226,6 +279,9 @@ class TaigaOAuthProvider(OAuthProvider):
         delivered to their own host. This implementation extracts the actual
         hostname and only accepts an exact match against the allowlist.
         """
+        for allowed_uri in self._allowed_exact_redirect_uris:
+            if self._matches_exact_redirect_uri(uri, allowed_uri):
+                return
         parsed = urlparse(uri)
         host = (parsed.hostname or "").lower()
         for scheme, allowed_host, allowed_port in self._allowed_redirect_targets:
@@ -237,7 +293,8 @@ class TaigaOAuthProvider(OAuthProvider):
                 return
         raise ValueError(
             f"Redirect URI not allowed: {uri!r}. "
-            f"Allowed targets: {self._allowed_redirect_targets}"
+            f"Allowed targets: {self._allowed_redirect_targets}, "
+            f"exact URIs: {self._allowed_exact_redirect_uris}"
         )
 
     # ---- DCR ------------------------------------------------------------
