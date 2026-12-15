@@ -152,6 +152,56 @@ async def test_register_client_accepts_vscode_redirect_uris(fresh_store):
 
 
 @pytest.mark.asyncio
+async def test_register_client_accepts_antigravity_redirect_uris(fresh_store):
+    """Google Antigravity uses ``antigravity.google/oauth-callback`` for local
+    surfaces (App, CLI, IDE) and ``antigravity.google.com/oauth/callback`` for
+    Remote Agents. Both HTTPS targets must pass DCR while scheme downgrades,
+    subdomains, and userinfo tricks remain rejected."""
+    provider = _make_provider(fresh_store)
+    local = await provider.register_client(
+        _make_client_info(
+            redirect_uris=["https://antigravity.google/oauth-callback"],
+            client_id="ag_local",
+            client_secret="sec_local",
+            client_name="Google Antigravity",
+            token_endpoint_auth_method="none",
+        )
+    )
+    remote = await provider.register_client(
+        _make_client_info(
+            redirect_uris=["https://antigravity.google.com/oauth/callback"],
+            client_id="ag_remote",
+            client_secret="sec_remote",
+            client_name="Google Antigravity Remote",
+            token_endpoint_auth_method="none",
+        )
+    )
+    assert [str(u) for u in local.redirect_uris] == [
+        "https://antigravity.google/oauth-callback"
+    ]
+    assert [str(u) for u in remote.redirect_uris] == [
+        "https://antigravity.google.com/oauth/callback"
+    ]
+
+    for bad_uri in (
+        "http://antigravity.google/oauth-callback",
+        "http://antigravity.google.com/oauth/callback",
+        "https://evil.antigravity.google/oauth-callback",
+        "https://antigravity.google.evil.com/oauth-callback",
+        "https://antigravity.google@evil.com/oauth-callback",
+    ):
+        with pytest.raises(ValueError, match="Redirect URI not allowed"):
+            await provider.register_client(
+                _make_client_info(
+                    redirect_uris=[bad_uri],
+                    client_id="ag_bad",
+                    client_name="bad",
+                    token_endpoint_auth_method="none",
+                )
+            )
+
+
+@pytest.mark.asyncio
 async def test_get_client_returns_none_for_unknown(fresh_store):
     """Anthropic requires HTTP 400 invalid_client — provider returns None and
     FastMCP renders the error so claude.ai re-DCRs."""

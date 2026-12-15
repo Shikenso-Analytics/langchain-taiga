@@ -98,6 +98,11 @@ class TaigaOAuthProvider(OAuthProvider):
         # client registration.
         ("https", "vscode.dev", None),
         ("https", "insiders.vscode.dev", None),
+        # Google Antigravity local surfaces (App, CLI, IDE) register
+        # ``https://antigravity.google/oauth-callback``; Remote Agents register
+        # ``https://antigravity.google.com/oauth/callback``.
+        ("https", "antigravity.google", None),
+        ("https", "antigravity.google.com", None),
         ("http", "localhost", None),   # MCP Inspector + VSCode local
         ("http", "127.0.0.1", None),   # IPv4 loopback alias
     )

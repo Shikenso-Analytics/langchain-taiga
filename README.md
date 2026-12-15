@@ -308,6 +308,7 @@ OAuth state lives in-process (per-pod in-memory dict). For production, run a sin
 |---|---|
 | **claude.ai** | Settings → Connectors → Add custom connector → URL `https://your-server/mcp` → sign in with Taiga creds. [Anthropic docs](https://support.anthropic.com/en/articles/11175166-getting-started-with-custom-connectors-using-remote-mcp). |
 | **VSCode (stable + Insiders + Web)** | MCP UI → "Add server" → HTTP → `https://your-server/mcp`. DCR runs automatically; the redirect URIs (`vscode.dev/redirect`, `insiders.vscode.dev/redirect`, `127.0.0.1:<port>`) are pre-allowed by the server's allowlist. |
+| **Google Antigravity** | Add HTTP server `https://your-server/mcp` (`agy mcp add --type http taiga https://your-server/mcp` or `mcp_config.json`). DCR runs automatically; both local (`antigravity.google/oauth-callback`) and Remote Agents (`antigravity.google.com/oauth/callback`) redirect URIs are pre-allowed. |
 | **Claude Desktop** | MCP config: `"transport": {"type": "http", "url": "https://your-server/mcp"}` |
 | **MCP Inspector** | `npx @modelcontextprotocol/inspector` → URL `https://your-server/mcp` → "Quick OAuth Flow" |
 

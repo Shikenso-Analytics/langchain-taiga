@@ -73,3 +73,28 @@ def test_public_client_dcr_round_trip():
         )
     assert resp.status_code == 201, resp.text
     assert "client_secret" not in resp.json()
+
+
+def test_antigravity_dcr_round_trip():
+    app, _ = build_remote_app()
+    with TestClient(app) as client:
+        for client_name, redirect_uri in (
+            ("Google Antigravity", "https://antigravity.google/oauth-callback"),
+            (
+                "Google Antigravity Remote",
+                "https://antigravity.google.com/oauth/callback",
+            ),
+        ):
+            resp = client.post(
+                "/register",
+                json={
+                    "token_endpoint_auth_method": "none",
+                    "redirect_uris": [redirect_uri],
+                    "client_name": client_name,
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                },
+            )
+            assert resp.status_code == 201, resp.text
+            assert resp.json()["redirect_uris"] == [redirect_uri]
+            assert "client_secret" not in resp.json()
