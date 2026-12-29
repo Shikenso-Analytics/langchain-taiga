@@ -8,6 +8,7 @@ from langchain_core.tools import BaseTool
 from langchain_taiga.tools import taiga_tools
 from langchain_taiga.tools.taiga_tools import search_entities_tool
 from langchain_tests.unit_tests import ToolsUnitTests
+from tests.unit_tests.fake_taiga_lists import FakeTaigaLists
 
 
 @pytest.fixture(autouse=True)
@@ -88,75 +89,25 @@ class _FakeEntity:
 class _FakeProject:
     id = 1
     members: list = []
-    # ``_list_project_entities`` constructs the resource managers with this.
-    requester = object()
 
     def __init__(self, entities):
-        self._entities = entities
-        # Records what got pushed server-side, so a test can assert on the
-        # query params rather than only on the filtered result.
-        self.list_user_stories_kwargs: list = []
-        # Same, for the issue/epic managers.
-        self.list_endpoint_kwargs: list = []
+        self.requester = FakeTaigaLists(entities)
 
-    def list_user_stories(self, **kwargs):
-        self.list_user_stories_kwargs.append(kwargs)
-        return self._entities
+    @property
+    def asked(self):
+        """The filters of every list request, so a test can assert on them and not only on the result."""
+        return self.requester.asked
 
     # Deliberately fail loudly instead of returning entities. python-taiga
-    # declares both of these ``(self)`` — they accept no queryparams — so
-    # calling them means every filter silently degrades to a full-project
-    # scan (139 sequential pages / 9.4 MB on a project with ~4k issues) and is
-    # then applied client-side. That is the regression this guards.
-    def list_issues(self):
-        raise AssertionError(
-            "search_entities_tool must not call project.list_issues(): it takes no "
-            "queryparams, so filters degrade to a full-project scan. Route through "
-            "_list_project_entities()."
-        )
+    # declares ``list_issues`` and ``list_epics`` as ``(self)`` — they accept
+    # no queryparams — so calling them means every filter silently degrades to
+    # a full-project scan (139 sequential pages / 9.4 MB on a project with ~4k
+    # issues) and is then applied client-side. All three also read pages of 30
+    # and hide whether the last one was reached.
+    def _refuse(self, *_args, **_kwargs):
+        raise AssertionError("search_entities_tool must list through _entity_rows(), not python-taiga's wrappers")
 
-    def list_epics(self):
-        raise AssertionError(
-            "search_entities_tool must not call project.list_epics(): it takes no "
-            "queryparams, so filters degrade to a full-project scan. Route through "
-            "_list_project_entities()."
-        )
-
-
-class _FakeListEndpoint:
-    """Stand-in for python-taiga's ``Issues`` / ``Epics`` resource managers.
-
-    ``_list_project_entities`` does ``Issues(project.requester).list(
-    project=..., **filters)``, so instances are both the class being
-    constructed and the manager being called. Recorded kwargs are exactly
-    what would have gone to the REST API as query params.
-
-    It ENFORCES the params it is given, not just records them. A fake that
-    recorded and ignored them could not tell a correct pushdown from one
-    that returns a different row set than the client predicate that follows
-    it — the test would pass either way. ``server_is_closed`` models what
-    the server knows about a row's status, deliberately separate from the
-    ``status_extra_info`` blob the row carries, so a row can be open to the
-    server while its closedness is unknowable to the client.
-    """
-
-    def __init__(self, entities, recorder):
-        self._entities = entities
-        self._recorder = recorder
-
-    def __call__(self, _requester):
-        return self
-
-    def list(self, **kwargs):
-        self._recorder.append(kwargs)
-        rows = self._entities
-        if kwargs.get("status__is_closed") == "false":
-            rows = [e for e in rows if getattr(e, "server_is_closed", False) is not True]
-        if "owner" in kwargs:
-            rows = [e for e in rows if e.owner == kwargs["owner"]]
-        if "assigned_to" in kwargs:
-            rows = [e for e in rows if e.assigned_to == kwargs["assigned_to"]]
-        return rows
+    list_issues = list_epics = list_user_stories = _refuse
 
 
 @pytest.fixture
@@ -182,11 +133,8 @@ def fake_search_env(monkeypatch):
         ),
     ]
     project = _FakeProject(entities)
-    endpoint = _FakeListEndpoint(entities, project.list_endpoint_kwargs)
 
     monkeypatch.setattr(taiga_tools, "get_project", lambda s: project)
-    monkeypatch.setattr(taiga_tools, "Issues", endpoint)
-    monkeypatch.setattr(taiga_tools, "Epics", endpoint)
     monkeypatch.setattr(
         taiga_tools, "list_all_statuses",
         lambda *a, **kw: {"issue_statuses": [], "us_statuses": [],
@@ -277,11 +225,8 @@ def test_created_after_filter_coerces_string_created_date(monkeypatch):
         ),
     ]
     project = _FakeProject(entities)
-    endpoint = _FakeListEndpoint(entities, project.list_endpoint_kwargs)
 
     monkeypatch.setattr(taiga_tools, "get_project", lambda s: project)
-    monkeypatch.setattr(taiga_tools, "Issues", endpoint)
-    monkeypatch.setattr(taiga_tools, "Epics", endpoint)
     monkeypatch.setattr(
         taiga_tools, "list_all_statuses",
         lambda *a, **kw: {"issue_statuses": []},
@@ -624,30 +569,14 @@ def test_owner_and_assigned_to_are_independent_filters(owner_search_env, monkeyp
 
 
 def test_owner_filter_is_pushed_server_side_for_userstories(owner_search_env, monkeypatch):
-    """``list_user_stories`` forwards **queryparams to the REST API, which
-    accepts ``owner=<id>``. On a real project this is a 1005 -> 286
+    """``/userstories`` accepts ``owner=<id>``. On a real project this is a 1005 -> 286
     cut before anything is scanned client-side."""
     _patch_llm(monkeypatch, {"owner": "Bob"})
     project = taiga_tools.get_project("p")
 
     _search(monkeypatch, {}, entity_type="userstory")
 
-    assert project.list_user_stories_kwargs == [{"owner": 5}]
-
-
-def test_owner_filter_is_never_pushed_down_when_searching_tasks(owner_search_env, monkeypatch):
-    """Tasks are reached by walking user stories, so pushing ``owner`` onto
-    that walk would select on the *story's* creator and silently drop every
-    task filed by that person under somebody else's story."""
-    for entity in owner_search_env:
-        entity.list_tasks = lambda: []
-        entity.is_closed = False
-    _patch_llm(monkeypatch, {"owner": "Bob"})
-    project = taiga_tools.get_project("p")
-
-    _search(monkeypatch, {}, entity_type="task")
-
-    assert project.list_user_stories_kwargs == [{}]
+    assert project.asked == [{"project": 1, "owner": 5}]
 
 
 def test_owner_filter_still_finds_a_departed_members_tickets(owner_search_env, monkeypatch):
@@ -686,7 +615,7 @@ def test_owner_filter_accepts_a_bare_user_id_without_any_lookup(owner_search_env
 
     assert calls == []  # no fuzzy lookup at all
     assert [m["ref"] for m in out["matches"]] == [2]
-    assert project.list_user_stories_kwargs == [{"owner": 51}]  # pushdown kept
+    assert project.asked == [{"project": 1, "owner": 51}]  # pushdown kept
 
 
 def test_owner_filter_reports_a_broken_user_lookup_instead_of_crashing(
@@ -782,11 +711,6 @@ def test_departed_owner_matches_partial_names_like_the_member_path(
 # ---------------------------------------------------------------------------
 
 
-def _endpoint_kwargs(monkeypatch):
-    """What ``_list_project_entities`` pushed to the REST layer."""
-    return taiga_tools.get_project("p").list_endpoint_kwargs
-
-
 def test_issue_search_pushes_the_owner_filter_server_side(owner_search_env, monkeypatch):
     """``Project.list_issues`` is declared ``(self)`` and takes no
     queryparams, so the pre-2.16 code paged the entire project down and
@@ -797,7 +721,7 @@ def test_issue_search_pushes_the_owner_filter_server_side(owner_search_env, monk
 
     _search(monkeypatch, {}, entity_type="issue")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1, "owner": 5}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1, "owner": 5}]
 
 
 def test_epic_search_pushes_the_owner_filter_server_side(owner_search_env, monkeypatch):
@@ -805,7 +729,7 @@ def test_epic_search_pushes_the_owner_filter_server_side(owner_search_env, monke
 
     _search(monkeypatch, {}, entity_type="epic")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1, "owner": 5}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1, "owner": 5}]
 
 
 def test_assignee_filter_is_pushed_server_side(owner_search_env, monkeypatch):
@@ -816,7 +740,7 @@ def test_assignee_filter_is_pushed_server_side(owner_search_env, monkeypatch):
 
     _search(monkeypatch, {}, entity_type="issue")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1, "assigned_to": 51}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1, "assigned_to": 51}]
 
 
 def test_ambiguous_owner_is_not_pushed_down(owner_search_env, monkeypatch):
@@ -831,7 +755,7 @@ def test_ambiguous_owner_is_not_pushed_down(owner_search_env, monkeypatch):
 
     _search(monkeypatch, {}, entity_type="issue")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1}]
 
 
 def test_milestone_is_never_pushed_down_for_epics(owner_search_env, monkeypatch):
@@ -842,7 +766,7 @@ def test_milestone_is_never_pushed_down_for_epics(owner_search_env, monkeypatch)
 
     _search(monkeypatch, {}, entity_type="epic")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1}]
 
 
 def test_milestone_is_pushed_down_for_issues(owner_search_env, monkeypatch):
@@ -851,7 +775,7 @@ def test_milestone_is_pushed_down_for_issues(owner_search_env, monkeypatch):
 
     _search(monkeypatch, {}, entity_type="issue")
 
-    assert _endpoint_kwargs(monkeypatch) == [{"project": 1, "milestone": 77}]
+    assert taiga_tools.get_project("p").asked == [{"project": 1, "milestone": 77}]
 
 
 # --- open_only -------------------------------------------------------------
@@ -881,7 +805,7 @@ def test_open_only_is_pushed_server_side(fake_search_env, monkeypatch):
         {"project_slug": "p", "query": "q", "entity_type": "issue", "open_only": True}
     )
 
-    assert taiga_tools.get_project("p").list_endpoint_kwargs == [
+    assert taiga_tools.get_project("p").asked == [
         {"project": 1, "status__is_closed": "false"}
     ]
 
@@ -896,22 +820,6 @@ def test_open_only_keeps_entities_whose_closedness_is_unknown(fake_search_env, m
     )
 
     assert [m["ref"] for m in json.loads(raw)["matches"]] == [1, 2, 3]
-
-
-def test_open_only_is_never_pushed_down_for_tasks(fake_search_env, monkeypatch):
-    """Tasks are reached by walking user stories, so the param would filter
-    the *stories* and drop open tasks living under a finished story. It is
-    still applied client-side against each task's own status."""
-    for entity in fake_search_env:
-        entity.is_closed = False
-        entity.list_tasks = lambda: []
-    _patch_llm(monkeypatch, {})
-
-    search_entities_tool.invoke(
-        {"project_slug": "p", "query": "q", "entity_type": "task", "open_only": True}
-    )
-
-    assert taiga_tools.get_project("p").list_user_stories_kwargs == [{}]
 
 
 def test_parse_prompt_marks_closed_statuses(fake_search_env, monkeypatch):
@@ -1188,13 +1096,6 @@ def test_milestone_list_is_fetched_once_not_per_match(fake_search_env, monkeypat
     assert len(calls) == 1
 
 
-def test_list_project_entities_raises_for_an_unroutable_type():
-    """Returning [] would turn a programming error into a plausible-looking
-    "no matches" — the silent-wrong-answer shape this tool exists to avoid."""
-    with pytest.raises(ValueError, match="no project-level list endpoint"):
-        taiga_tools._list_project_entities(object(), "task")
-
-
 # --- codex adversarial-review follow-ups -----------------------------------
 
 
@@ -1303,8 +1204,8 @@ def test_subject_combines_with_open_only(subject_search_env):
     out = _search_subject(subject="team_a/2026/job_1", open_only=True)
 
     assert out["matches"] == []
-    assert taiga_tools.get_project("p").list_endpoint_kwargs == [
-        {"project": 1, "status__is_closed": "false"}
+    assert taiga_tools.get_project("p").asked == [
+        {"project": 1, "status__is_closed": "false", "q": '"team_a/2026/job_1"'}
     ]
 
 

@@ -19,6 +19,7 @@ from langchain_taiga.tools.taiga_tools import (
     search_entities_tool,
 )
 from tests.unit_tests.test_lean_entity_reads import _story, _Stub
+from tests.unit_tests.fake_taiga_lists import FakeTaigaLists
 from tests.unit_tests.test_search_entities_tool import (  # noqa: F401 - fake_search_env is a fixture
     _FakeEntity,
     _FakeProject,
@@ -36,21 +37,9 @@ def _row(ref, *, is_closed, status):
     return entity
 
 
-class _StoryProject(_FakeProject):
-    """``/userstories`` as Taiga answers it: both closed params are applied, each to its own flag."""
-
-    def __init__(self, entities, enforce=True):
-        super().__init__(entities)
-        self._enforce = enforce
-
-    def list_user_stories(self, **kwargs):
-        self.list_user_stories_kwargs.append(kwargs)
-        rows = self._entities
-        if self._enforce and kwargs.get("is_closed") == "false":
-            rows = [e for e in rows if e.is_closed is not True]
-        if self._enforce and kwargs.get("status__is_closed") == "false":
-            rows = [e for e in rows if e.status_extra_info["is_closed"] is not True]
-        return rows
+class _IgnoresFilters(FakeTaigaLists):
+    def _matches(self, endpoint, row, query):
+        return True
 
 
 def _rows():
@@ -72,7 +61,7 @@ def _search_env(monkeypatch, project):
 @pytest.fixture
 def stories(request, monkeypatch):
     request.getfixturevalue("fake_search_env")
-    return _search_env(monkeypatch, _StoryProject(_rows()))
+    return _search_env(monkeypatch, _FakeProject(_rows()))
 
 
 def _search_stories(**params):
@@ -99,15 +88,16 @@ def test_open_only_keeps_the_stories_the_web_client_shows_as_open(stories):
 
 def test_open_only_asks_taiga_for_the_storys_own_flag(stories):
     _search_stories(open_only=True)
-    assert stories.list_user_stories_kwargs == [{"is_closed": "false"}]
+    assert stories.asked == [{"project": 1, "is_closed": "false"}]
 
 
 @pytest.mark.usefixtures("fake_search_env")
 def test_open_only_holds_even_where_the_server_ignores_the_param(monkeypatch):
     """The client-side predicate decides on the same flag, so it does not depend on the pushdown."""
-    project = _search_env(monkeypatch, _StoryProject(_rows(), enforce=False))
+    project = _search_env(monkeypatch, _FakeProject(_rows()))
+    project.requester = _IgnoresFilters(_rows())
     assert [m["ref"] for m in _search_stories(open_only=True)["matches"]] == [2, 3]
-    assert project.list_user_stories_kwargs == [{"is_closed": "false"}]
+    assert project.asked == [{"project": 1, "is_closed": "false"}]
 
 
 # -- the flag itself --------------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import contextvars
+import functools
 import hashlib
 import importlib
 import json
@@ -13,10 +14,11 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
-from typing import Annotated, Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Annotated, Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx
@@ -32,7 +34,7 @@ from langchain_openai import ChatOpenAI
 from pydantic import BeforeValidator
 from taiga import TaigaAPI
 from taiga.exceptions import TaigaRestException
-from taiga.models import Project, EpicStatuses, Epics, Issues
+from taiga.models import Project, EpicStatuses, Epics, Issues, Tasks, UserStories
 
 from langchain_taiga import upload_tickets
 from langchain_taiga.tools import output
@@ -69,6 +71,27 @@ logger = logging.getLogger(__name__)
 TAIGA_HTTP_CONNECT_TIMEOUT = float(os.getenv("TAIGA_HTTP_CONNECT_TIMEOUT", "10"))
 TAIGA_HTTP_READ_TIMEOUT = float(os.getenv("TAIGA_HTTP_READ_TIMEOUT", "300"))
 
+#: ``time.monotonic()`` by which the running call must end; None outside ``_taiga_requests_end_by``.
+_http_deadline: contextvars.ContextVar[Optional[float]] = contextvars.ContextVar("taiga_http_deadline", default=None)
+
+
+@contextmanager
+def _taiga_requests_end_by(deadline: float) -> Iterator[None]:
+    """Cap the timeout of every python-taiga request made inside at the time left until ``deadline``."""
+    token = _http_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _http_deadline.reset(token)
+
+
+def _within_deadline(timeout: tuple) -> tuple:
+    deadline = _http_deadline.get()
+    if deadline is None:
+        return timeout
+    left = max(deadline - time.monotonic(), 1.0)
+    return tuple(min(limit, left) for limit in timeout)
+
 
 class _TimeoutDefaultingRequests:
     """Forwards to ``requests``, defaulting a timeout on the HTTP verbs.
@@ -89,7 +112,7 @@ class _TimeoutDefaultingRequests:
             return attr
 
         def _with_timeout(*args, **kwargs):
-            kwargs.setdefault("timeout", self._timeout)
+            kwargs.setdefault("timeout", _within_deadline(self._timeout))
             return attr(*args, **kwargs)
 
         return _with_timeout
@@ -148,7 +171,8 @@ MAX_INLINE_ATTACHMENT_BYTES = int(os.getenv("TAIGA_MAX_INLINE_ATTACHMENT_BYTES",
 # Completions and no structured-output mode at all (it prompts for JSON and
 # extracts it with a regex), so neither precondition holds.
 if OPENAI_API_KEY:
-    small_llm = ChatOpenAI(model=os.getenv("TAIGA_SMALL_LLM_MODEL", "gpt-5.6-luna"))
+    # Answers take one or two seconds. Without a timeout a silent provider holds the call for good.
+    small_llm = ChatOpenAI(model=os.getenv("TAIGA_SMALL_LLM_MODEL", "gpt-5.6-luna"), timeout=30)
 else:
     small_llm = ChatOllama(model="llama3.2:3b")
 
@@ -689,12 +713,10 @@ Query: {query}
 Return ONLY a JSON list of numeric IDs (e.g. [13, 14]) with no extra formatting.
 """
 
-    try:
-        response = small_llm.invoke([HumanMessage(content=prompt)])
-        return json.loads(response.content.strip())
-    except Exception as e:
-        print(f"Error finding {attribute_type} IDs: {e}")
-        return []
+    # Not caught: ``[]`` means "nothing by that name", and the callers cache it for a day. A model
+    # that is down for a moment would make a real status unknown until tomorrow.
+    response = small_llm.invoke([HumanMessage(content=prompt)])
+    return json.loads(response.content.strip())
 
 
 @cached(cache=find_issue_type_cache, key=_user_scoped_key, lock=_cache_lock)
@@ -1351,19 +1373,17 @@ def _entity_is_closed(entity: Any, status_info: Union[Dict, Callable[[], Dict]])
     return status_info.get("is_closed")
 
 
-def _milestone_label(entity: Any, milestone_names: Dict[int, str]) -> Optional[str]:
+def _milestone_label(entity: Any, sprint_names: Callable[[], Dict[int, str]]) -> Optional[str]:
     """Human-readable sprint name for ``entity``, or None for the backlog.
 
     User stories ship ``milestone_name`` inline. Issues carry only the
-    ``milestone`` id, so it is resolved against a map the caller builds
-    once — passing the data in rather than reaching back into
-    ``list_milestones`` per entity, whose cache is both short-lived and
-    backed by a 4-page/~1 MB fetch. Epics have no milestone field at all
+    ``milestone`` id, so it is resolved against ``sprint_names``, which is
+    called only then. Epics have no milestone field at all
     (the key is absent from the payload, not null) and always land on None.
 
     Args:
         entity: A python-taiga entity.
-        milestone_names: ``{milestone_id: name}`` for the project.
+        sprint_names: Returns ``{milestone_id: name}`` for the project.
 
     Returns:
         The sprint name, or None when the entity is in the backlog or its
@@ -1375,50 +1395,127 @@ def _milestone_label(entity: Any, milestone_names: Dict[int, str]) -> Optional[s
     milestone_id = getattr(entity, "milestone", None)
     if not milestone_id:
         return None
-    return milestone_names.get(milestone_id)
+    return sprint_names().get(milestone_id)
 
 
-def _list_project_entities(project: Any, norm_type: str, **queryparams: Any) -> Any:
-    """List a project's entities of ``norm_type`` with filters pushed server-side.
+# --- the listing behind search_entities_tool ---------------------------------
 
-    python-taiga's convenience wrappers are asymmetric: ``list_user_stories``
-    forwards ``**queryparams`` to the REST call, but ``Project.list_issues``
-    and ``Project.list_epics`` are declared ``(self)`` and accept nothing.
-    That is a *wrapper* limitation, not an API one — ``/issues`` and ``/epics``
-    honour the same ``owner`` / ``assigned_to`` / ``status__is_closed`` params
-    as ``/userstories``. Going through the resource managers directly keeps
-    the filter on the server instead of paging the entire project down and
-    discarding almost all of it in the client-side loop below.
+_LIST_MANAGERS = {"us": UserStories, "issue": Issues, "epic": Epics, "task": Tasks}
 
-    The difference is not marginal. On a project with ~4k issues (139
-    sequential pages of 30, refetched in full on every search because no
-    entity list is cached) one owner-filtered issue query measured 0.2s
-    against 45.9s for the unfiltered walk, returning the identical rows.
+#: Taiga's own maximum. A server that allows less sends smaller pages, which end the same way.
+_SEARCH_PAGE_SIZE = 1000
 
-    Args:
-        project: A python-taiga ``Project``.
-        norm_type: Normalised entity type: ``'us'``, ``'issue'`` or ``'epic'``.
-            ``'task'`` is not routed here — tasks are reached by walking user
-            stories, so they have no project-level list endpoint to filter.
-        **queryparams: REST query params to push server-side.
+#: Seconds one search may take. MCP clients give up after a few minutes and do not say so to the
+#: server, which would go on listing for nobody.
+TAIGA_SEARCH_DEADLINE = float(os.getenv("TAIGA_SEARCH_DEADLINE", "180"))
 
-    Returns:
-        The entity list.
+
+class _SearchIncomplete(Exception):
+    """The search stopped before it had seen every row, so what it has is no answer."""
+
+    def __init__(self, reason: str, code: int) -> None:
+        super().__init__(reason)
+        self.code = code
+
+
+def _check_search_deadline() -> None:
+    deadline = _http_deadline.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise _SearchIncomplete(f"it reached its time limit of {TAIGA_SEARCH_DEADLINE:.0f} s", 504)
+
+
+# A word that Postgres cuts up the same way in a query and in the middle of a text. Found by
+# fuzzing, so widen it only with test_postgres_always_finds_the_row_the_narrowing_words_came_from.
+_NARROWING_WORD = re.compile(r"[0-9A-Za-z][0-9A-Za-z_./:,;()\-]{0,199}")
+
+
+def _narrowing_words(subject: str) -> Optional[str]:
+    """A ``q=`` that lets Taiga preselect rows for an exact ``subject``, or None to list them all.
+
+    Taiga cannot filter by subject, but ``q`` searches subject, tags, ref and description by words.
+    The caller still compares the whole subject, so ``q`` may return too many rows and never too
+    few: a row it leaves out is a ticket reported as missing. Hence only plain words, each in the
+    double quotes that keep Taiga from reading ``and``/``or``/``not`` as operators, and none from the
+    first ``<`` on, where Postgres may take the rest of the text for a tag.
+    """
+    words = []
+    for word in re.split(r"[ \t\r\n\f\v]+", subject):
+        if "<" in word:
+            break
+        if _NARROWING_WORD.fullmatch(word) and "://" not in word:
+            words.append(f'"{word}"')
+    return " ".join(words[:8]) or None
+
+
+def _fetch_entity_page(project: Any, norm_type: str, params: Dict[str, Any]) -> Tuple[List[Any], bool]:
+    """One page of the project's ``norm_type`` rows, and whether another follows. One retry.
+
+    Goes to the endpoint itself because python-taiga's ``list()`` hides the paging headers, and its
+    ``Project.list_issues`` / ``list_epics`` take no filters at all.
 
     Raises:
-        ValueError: for a type with no project-level list endpoint. Raising
-            beats returning ``[]``: the caller already converts exceptions
-            into a structured 500, whereas an empty list would turn a
-            programming error into a plausible-looking "no matches" — the
-            exact silent-wrong-answer shape the rest of this tool fights.
+        _SearchIncomplete: when the page cannot be had, whatever the reason.
     """
-    if norm_type == "us":
-        return project.list_user_stories(**queryparams)
-    if norm_type == "issue":
-        return Issues(project.requester).list(project=project.id, **queryparams)
-    if norm_type == "epic":
-        return Epics(project.requester).list(project=project.id, **queryparams)
-    raise ValueError(f"no project-level list endpoint for norm_type {norm_type!r}")
+    manager = _LIST_MANAGERS[norm_type](project.requester)
+    endpoint = manager.instance.endpoint
+    query = {"project": project.id, "page_size": _SEARCH_PAGE_SIZE, **params}
+    for last_try in (False, True):
+        _check_search_deadline()
+        try:
+            response = project.requester.get(endpoint, query=query)
+            if response.status_code != 200:  # python-taiga raises for 400 to 500 only
+                raise TaigaRestException(endpoint, response.status_code, response.text, "GET")
+            rows = response.json()
+            if not isinstance(rows, list) or "x-paginated" not in response.headers:
+                raise ValueError("Taiga's answer is not a page of a list")
+            return manager.parse_list(rows), bool(response.headers.get("X-Pagination-Next"))
+        except Exception as exc:
+            code = _taiga_error_code(exc, 502)
+            if code == 404:  # the page is gone, not the project
+                code = 502
+            if last_try or code < 500:
+                raise _SearchIncomplete(f"Taiga did not deliver a page of the list ({exc})", code) from exc
+    raise AssertionError("unreachable")
+
+
+def _entity_rows(project: Any, norm_type: str, filters: Dict[str, Any]) -> Iterator[Tuple[Any, bool]]:
+    """Every row of the project that passes ``filters``, once, as ``(row, is_last)``.
+
+    What fits one page comes in Taiga's own order. Beyond that the rows are walked by creation date,
+    newest first, because page numbers lose rows: when a ticket on a page already read is deleted or
+    leaves the filter, all later ones move up and the first of the next page is never seen. A date
+    does not move, so a row that is there and matches during the whole search is always returned.
+    Epics cannot be sorted and keep page numbers.
+    """
+    rows, more = _fetch_entity_page(project, norm_type, filters)
+    yield from ((row, not more and row is rows[-1]) for row in rows)
+
+    seen = {row.id for row in rows}
+    by_date = norm_type != "epic"
+    walk = {**filters, "order_by": "-created_date"} if by_date else dict(filters)
+    page = 1 if by_date else 2
+    while more:
+        rows, more = _fetch_entity_page(project, norm_type, {**walk, "page": page})
+        page += 1
+        if by_date and rows:
+            until = _just_after_last_created(rows)
+            if until != walk.get("created_date__lte"):  # else: a full page of one moment, turn it
+                walk["created_date__lte"], page = until, 1
+        new = [row for row in rows if row.id not in seen]
+        seen.update(row.id for row in new)
+        yield from ((row, not more and row is new[-1]) for row in new)
+
+
+def _just_after_last_created(rows: List[Any]) -> str:
+    """The bound for the page behind ``rows``, which must be sorted newest first.
+
+    One millisecond late: Taiga cuts ``created_date`` to milliseconds when it prints it and compares
+    in microseconds, so the printed date would leave out the row it came from.
+    """
+    created = [_coerce_to_aware_datetime(row.created_date) for row in rows]
+    if None in created or any(later < earlier for later, earlier in zip(created, created[1:])):
+        raise _SearchIncomplete("Taiga did not sort the list by creation date", 502)
+    return (created[-1] + timedelta(milliseconds=1)).isoformat()
 
 
 @tool(parse_docstring=True)
@@ -1715,19 +1812,20 @@ def _coerce_to_aware_datetime(value: Any) -> Optional[datetime]:
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
     if isinstance(value, str):
         try:
-            # dateutil is already a transitive dependency via python-taiga;
-            # it handles every flavour of ISO-8601 Taiga has been observed
-            # to emit (microseconds, Z, +0000 with or without colon).
-            from dateutil.parser import parse as _du_parse
+            dt = datetime.fromisoformat(value)  # reads all of the above, 100x faster than dateutil
+        except ValueError:
+            try:
+                # dateutil is already a transitive dependency via python-taiga.
+                from dateutil.parser import parse as _du_parse
 
-            dt = _du_parse(value)
-        except Exception:
-            return None
+                dt = _du_parse(value)
+            except Exception:
+                return None
         return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return None
 
 
-_SEARCH_META_KEYS = ("count", "max_results", "truncated")
+_SEARCH_META_KEYS = ("count", "max_results", "truncated", "warnings")
 _SEARCH_FIELDS = {
     "matches": frozenset(
         {
@@ -1752,7 +1850,7 @@ def search_entities_tool(
     compact: bool = False,
 ) -> str:
     """
-    Search tasks/userstories/issues/epics using natural language filters with client-side matching.
+    Search tasks/userstories/issues/epics using natural language filters, or by exact subject.
     Use when:
       - Looking for items matching complex criteria
       - Needing flexible search beyond API filter capabilities
@@ -1761,6 +1859,10 @@ def search_entities_tool(
         ticket a script filed under a job name: pass ``subject`` instead of
         ``query``. A query is turned into filters by a language model, and a
         bare identifier can come back as a filter that matches nothing.
+
+    Words in a query are looked for in subjects only: Taiga's lists carry
+    no descriptions, so those are not searched, and ``description`` stays
+    empty unless ``include_custom_attributes`` loads each match in full.
 
     Performance note: each match enriched with custom attributes triggers
     one extra Taiga API call. For overview/aggregation queries
@@ -1775,8 +1877,8 @@ def search_entities_tool(
             Leave it out when ``subject`` is given.
         entity_type: 'task', 'userstory', 'issue', or 'epic'.
         max_results: Cap on number of matched entities returned. Defaults
-            to 200. The response payload includes a ``truncated`` flag so
-            callers can detect when more matches exist beyond the cap.
+            to 200. The search ends there; ``truncated`` then says that rows
+            were left unchecked, so more matches may exist.
         include_custom_attributes: If True, fetch each match's custom
             attribute values via an extra API call per entity. Default
             False — leave off unless the values are actually needed.
@@ -1799,16 +1901,23 @@ def search_entities_tool(
             ``query``, not together with it. It combines with
             ``entity_type``, ``open_only`` and ``max_results``.
         fields: Dotted paths to keep, e.g. "matches.ref" or
-            "matches.status". ``count``, ``max_results`` and ``truncated``
-            are always kept, so a cut-down answer still says whether it is
-            complete. Unknown keys fail the call. Omit for the full answer.
+            "matches.status". ``count``, ``max_results``, ``truncated`` and
+            ``warnings`` are always kept, so a cut-down answer still says
+            whether it is complete. Unknown keys fail the call. Omit for the full answer.
         compact: Return single-line JSON without indentation. Without
             ``fields`` it also drops null values.
 
     Returns:
         JSON object with ``matches`` (list of entities), ``truncated``
-        (bool — was the max_results cap hit?), ``count`` (length of
-        matches), and ``max_results`` (the cap that was applied).
+        (bool — did the max_results cap end the search before every row was
+        checked?), ``count`` (length of matches), and ``max_results`` (the
+        cap that was applied). ``warnings`` is there only when the query
+        named a status or sprint the project does not have.
+
+        A search that could not check every row (time limit, or Taiga
+        failed in between) answers ``error``, ``code`` and
+        ``incomplete: true`` instead, with ``rows_checked`` and the
+        ``partial_match_refs`` found so far. That is never "no match".
 
         Each match carries both ``owner`` (the username of whoever filed
         it) and ``assigned_to`` (whoever is responsible for it now).
@@ -1837,6 +1946,55 @@ def search_entities_tool(
           assigned to me", filter on the owner and drop the matches whose
           ``assigned_to`` is that same person — both fields are in the
           response precisely so this needs no second call.
+    """
+    progress = SimpleNamespace(rows_checked=0, matches=[])
+    try:
+        with _taiga_requests_end_by(time.monotonic() + TAIGA_SEARCH_DEADLINE):
+            return _search_entities(
+                progress,
+                project_slug,
+                query,
+                entity_type,
+                max_results,
+                include_custom_attributes,
+                open_only,
+                subject,
+                fields,
+                compact,
+            )
+    except _SearchIncomplete as stop:
+        # An error without ``matches`` and ``count``: a script that files a ticket when it finds none
+        # must not be able to read this as "there is none".
+        return output.error(
+            f"The search is incomplete: {stop}. {progress.rows_checked} rows were checked, so a ticket "
+            "that is missing here may still exist. Try again or narrow the search (exact subject, "
+            "open_only, a person, a status, a sprint).",
+            stop.code,
+            compact=compact,
+            incomplete=True,
+            rows_checked=progress.rows_checked,
+            partial_match_refs=[match["ref"] for match in progress.matches],
+        )
+    except TaigaRestException as e:  # one of the lookups around the listing: sprints, statuses, tags
+        return output.error(f"Search failed: {e}", _taiga_error_code(e), compact=compact)
+
+
+def _search_entities(
+    progress: SimpleNamespace,
+    project_slug: str,
+    query: Optional[str],
+    entity_type: str,
+    max_results: int,
+    include_custom_attributes: bool,
+    open_only: bool,
+    subject: Optional[str],
+    fields: Optional[List[str]],
+    compact: bool,
+) -> str:
+    """``search_entities_tool`` itself. Keeps ``progress`` current for the case that it is stopped.
+
+    Raises:
+        _SearchIncomplete: when it could not look at every row it had to.
     """
     norm_type = normalize_entity_type(entity_type)
     if not norm_type:
@@ -1878,8 +2036,6 @@ def search_entities_tool(
     if not project:
         return output.error(f"Project '{project_slug}' not found", 404, compact=compact)
 
-    milestones = list_milestones(project_slug)
-
     # Convert natural language to search criteria
     # Short-circuit: an exact subject, or a catch-all query like "all",
     # "all epics", etc., skips LLM parsing entirely.
@@ -1889,6 +2045,7 @@ def search_entities_tool(
     else:
         # Everything below feeds only the parse prompt, so it is fetched only
         # when there is a prompt to build.
+        milestones = list_milestones(project_slug)
         statuses = list_all_statuses(project_slug, norm_type)
         # Hand the parser Taiga's ``is_closed`` flag, not just the names. Without
         # it the model can only reason lexically about a negated query, and
@@ -1938,7 +2095,7 @@ Possible parameters:
 - owner: str (username/ID of the person who CREATED/filed the item — the author/reporter. Use for "created by", "filed by", "reported by", "angelegt von", "erstellt von". NOT the same as assigned_to. Only set this when the query NAMES a person; a first-person query like "my tickets" carries no name and must leave this null.)
 - milestone: str (sprint/milestone name, e.g. "Sprint 83")
 - tags: List[str]
-- text_search: str (searches subject/description). Only set text_search if the user explicitly wants to search for specific words in subjects or descriptions.
+- text_search: str (searches the subject only; descriptions cannot be searched). Only set text_search if the user explicitly wants to search for specific words.
 - created_after: date (YYYY-MM-DD)
 - closed_before: date (YYYY-MM-DD)
 
@@ -2013,9 +2170,8 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             owner_ids = [int(owner_query)]
         else:
             # ``find_users`` calls the LLM *outside* its own try, so a
-            # provider timeout or rate-limit propagates from here — and this
-            # block sits outside the entity-listing try below, so without a
-            # guard the whole tool call raises instead of returning the
+            # provider timeout or rate-limit propagates from here, and without
+            # a guard the whole tool call raises instead of returning the
             # structured error every other lookup failure gets. The
             # query-parsing call above is wrapped for exactly this reason.
             try:
@@ -2069,59 +2225,12 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             if not assigned_to_ids:
                 assigned_to_name_key = assignee_query.casefold()
 
-    # Fetch entities (with server-side filtering when possible)
-    try:
-        if norm_type == "task":
-            us_kwargs = {}
-            if milestone_id is not None:
-                us_kwargs["milestone"] = milestone_id
-            # NB: none of ``owner`` / ``assigned_to`` / ``status__is_closed``
-            # is pushed down here. Tasks are reached by walking user stories,
-            # so every one of those params would select on the *story* and
-            # silently drop tasks that are filed by, assigned to, or open
-            # under somebody else's story. This branch therefore builds its
-            # own kwargs rather than sharing the project-level set below.
-            #
-            # KNOWN GAP (pre-dates ``open_only``, unchanged here): the
-            # ``us.is_closed`` skip below means tasks are only ever collected
-            # from OPEN stories, so an open task parked under a finished
-            # story is invisible to every task search — with or without
-            # ``open_only``. Widening it would make each task search walk
-            # every story in the project (1013 on one real project), so
-            # it is left as-is rather than changed as a side effect of this
-            # commit. ``open_only`` therefore narrows tasks client-side by
-            # each task's own status, but only within that already-narrowed
-            # set.
-            entities = []
-            for us in project.list_user_stories(**us_kwargs):
-                if us.is_closed:
-                    continue
-                entities.extend(us.list_tasks())
-        else:
-            # Everything resolvable to a single value is pushed server-side.
-            # The client-side pass below still enforces every filter, so a
-            # param the API ignores costs correctness nothing — only the
-            # saved round-trips.
-            list_kwargs: Dict[str, Any] = {}
-            if milestone_id is not None and norm_type != "epic":
-                # Epics have no milestone field at all (the key is absent
-                # from the payload rather than null), so the param would be
-                # meaningless.
-                list_kwargs["milestone"] = milestone_id
-            if owner_ids and len(owner_ids) == 1:
-                list_kwargs["owner"] = owner_ids[0]
-            if assigned_to_ids and len(assigned_to_ids) == 1:
-                list_kwargs["assigned_to"] = assigned_to_ids[0]
-            if open_only:
-                # A story's own flag can disagree with its status (``_entity_is_closed``).
-                closed_param = "is_closed" if norm_type == "us" else "status__is_closed"
-                list_kwargs[closed_param] = "false"
-            entities = _list_project_entities(project, norm_type, **list_kwargs)
-    except Exception as e:
-        return output.error(f"Entity listing failed: {str(e)}", 500, compact=compact)
-
     # Resolve filters upfront
     resolved_filters = {}
+    # Names the project does not know. An empty answer without them would read as "no such ticket".
+    warnings: List[str] = []
+    if milestone_requested and milestone_id is None:
+        warnings.append(f"This project has no sprint like '{search_params['milestone']}'.")
 
     # Status resolution. Tri-stated like the owner/assignee filters: ``None``
     # means no status filter was asked for, an empty list means "the
@@ -2142,10 +2251,14 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
     if isinstance(requested_status_names, list):
         resolved_status_ids: List[int] = []
         for status_name in requested_status_names:
-            resolved_status_ids.extend(
-                find_status_ids(project_slug, norm_type, status_name)
-            )
-        status_ids = list(set(resolved_status_ids))
+            try:
+                found = find_status_ids(project_slug, norm_type, status_name)
+            except Exception as e:
+                return output.error(f"Status lookup failed: {e}", _taiga_error_code(e), compact=compact)
+            if not found:
+                warnings.append(f"This project has no {entity_type} status like '{status_name}'.")
+            resolved_status_ids.extend(found)
+        status_ids = sorted(set(resolved_status_ids))
 
     # Tag resolution. Derived only from ``search_params``, so it belongs
     # here with the other upfront resolutions rather than being rebuilt
@@ -2173,30 +2286,59 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             tzinfo=timezone.utc
         )
 
-    # Sprint id -> name, built once from the list already fetched above.
-    # ``_milestone_label`` takes this map rather than calling
-    # ``list_milestones`` per entity: that cache is 5-minute TTL over a
-    # 4-page/~1 MB fetch, so a long enough loop can outrun it and silently
-    # re-pay mid-iteration.
-    milestone_names_by_id = {m["id"]: m.get("name") for m in milestones}
+    # Sprint id -> name, built once, and only when a match needs it: the list
+    # is a 4-page/~1 MB fetch behind a cache of 5 minutes, which a long search
+    # can outlive.
+    @functools.cache
+    def sprint_names() -> Dict[int, str]:
+        return {m["id"]: m.get("name") for m in list_milestones(project_slug)}
+
+    wants_sprint_name = output.wants(paths, "matches", "milestone_name")
+
+    # What Taiga can filter itself. Everything below is checked again on each
+    # row, so a parameter Taiga ignores costs time and no correctness. The
+    # opposite is not repaired by anything: a row Taiga leaves out is gone.
+    # Hence no ``tags`` (Taiga matches ANY of several and minds their case),
+    # and a person only as a single id, never as an unresolved name, which
+    # may be a former member whose tickets still carry it.
+    list_filters: Dict[str, Any] = {}
+    if milestone_id is not None and norm_type != "epic":
+        # Epics have no milestone field at all (the key is absent from the
+        # payload rather than null), so the param would be meaningless.
+        list_filters["milestone"] = milestone_id
+    if owner_ids and len(owner_ids) == 1:
+        list_filters["owner"] = owner_ids[0]
+    if assigned_to_ids and len(assigned_to_ids) == 1:
+        list_filters["assigned_to"] = assigned_to_ids[0]
+    if status_ids:
+        list_filters["status"] = ",".join(str(status_id) for status_id in status_ids)
+    if open_only:
+        # A story's own flag can disagree with its status (``_entity_is_closed``).
+        list_filters["is_closed" if norm_type == "us" else "status__is_closed"] = "false"
+    if resolved_filters.get("created_after"):
+        list_filters["created_date__gte"] = resolved_filters["created_after"].isoformat()
+    if subject_key is not None:
+        words = _narrowing_words(subject_key)
+        if words:
+            list_filters["q"] = words
+
+    # A status or sprint that does not exist matches nothing, which needs no listing.
+    nothing_can_match = status_ids == [] or (milestone_requested and milestone_id is None)
+    rows = iter(()) if nothing_can_match else _entity_rows(project, norm_type, list_filters)
 
     # Client-side filtering
-    matches = []
+    matches = progress.matches
     cap_hit = False
-    for entity in entities:
+    for entity, is_last in rows:
+        progress.rows_checked += 1
         match = True
         status_info = _status_summary(project_slug, norm_type, entity)
         is_closed = _entity_is_closed(entity, status_info)
 
-        # Milestone filter (client-side fallback for entities not server-filtered).
-        # Keyed off ``milestone_requested``, not off ``milestone_id``: a sprint
-        # name that resolves to nothing must match nothing rather than fail open.
-        # The ``is None`` arm is not redundant — backlog entities also carry
-        # ``milestone = None``, so comparing against an unresolved filter would
-        # match every one of them instead of none.
-        if milestone_requested:
-            if milestone_id is None or getattr(entity, "milestone", None) != milestone_id:
-                match = False
+        # Milestone filter. A sprint name that resolves to nothing never gets
+        # here: ``nothing_can_match`` answers it.
+        if milestone_id is not None and getattr(entity, "milestone", None) != milestone_id:
+            match = False
 
         # Status filter
         if status_ids is not None and entity.status not in status_ids:
@@ -2242,12 +2384,9 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
         if subject_key is not None and (getattr(entity, "subject", None) or "").strip() != subject_key:
             match = False
 
-        # Text search
+        # Text search. Subject only: Taiga's list rows carry no description.
         if search_params.get("text_search"):
-            search_text = search_params["text_search"].lower()
-            subject_match = search_text in entity.subject.lower()
-            desc_match = search_text in (getattr(entity, "description", "") or "").lower()
-            if not (subject_match or desc_match):
+            if search_params["text_search"].lower() not in entity.subject.lower():
                 match = False
 
         # Date filters. Both sides must be tz-aware datetimes — Taiga
@@ -2269,7 +2408,7 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
                 match = False
 
         if match:
-            description = getattr(entity, "description", "") or ""
+            description = ""
             custom_attributes: List[Dict] = []
 
             # Per-match enrichment is opt-in: ``fetch_entity`` triggers
@@ -2277,14 +2416,16 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             # search is an N+1 storm that dominates response time. Only
             # do it when the caller asked for custom attributes.
             if include_custom_attributes:
+                _check_search_deadline()
                 try:
                     full_entity = fetch_entity(project, norm_type, entity.ref)
                     if full_entity:
-                        if not description:
-                            description = getattr(full_entity, "description", "") or ""
+                        description = getattr(full_entity, "description", "") or ""
                         custom_attributes = get_formatted_custom_attributes(full_entity, project, norm_type)
                 except Exception:
                     pass
+                if not custom_attributes:
+                    _check_search_deadline()  # "none" is also what a request cut off by it looks like
 
             matches.append(
                 {
@@ -2304,7 +2445,7 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
                     # both means the backlog — or an epic, which has no
                     # milestone concept at all.
                     "milestone": getattr(entity, "milestone", None),
-                    "milestone_name": _milestone_label(entity, milestone_names_by_id),
+                    "milestone_name": _milestone_label(entity, sprint_names) if wants_sprint_name else None,
                     "created_date": (entity.created_date if entity.created_date else None),
                     "due_date": getattr(entity, "due_date", None),
                     "custom_attributes": custom_attributes,
@@ -2312,14 +2453,11 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
                 }
             )
 
-            # Cap is caller-controlled. ``cap_hit`` is set ONLY when we
-            # actually break out early — relying on ``len == cap`` after
-            # the loop reports false-positive ``truncated=True`` for a
-            # search whose total result set happens to land exactly on
-            # the cap (e.g. ``max_results=200`` with exactly 200 real
-            # matches and no remaining entities to test).
+            # Cap is caller-controlled and ends the listing too. ``truncated``
+            # then means "rows were left unchecked", so a cap that is reached
+            # on the very last row of the project does not set it.
             if len(matches) >= max_results:
-                cap_hit = True
+                cap_hit = not is_last
                 break
 
     result = {
@@ -2328,6 +2466,8 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
         "max_results": max_results,
         "truncated": cap_hit,
     }
+    if warnings:
+        result["warnings"] = warnings
     if paths is None:
         return output.dumps(result, compact=compact, projected=False)
     answer = output.project_keeping(result, paths, _SEARCH_META_KEYS)
@@ -3607,7 +3747,10 @@ def update_entity_by_ref_tool(
                 )
             updates["status"] = status_id
         else:
-            status_ids = find_status_ids(project_slug, entity_type, status)
+            try:
+                status_ids = find_status_ids(project_slug, entity_type, status)
+            except Exception as e:
+                return output.error(f"Status lookup failed: {e}", _taiga_error_code(e), compact=compact)
             if not status_ids:
                 return output.error(f"Status '{status}' not found", 404, compact=compact)
             updates["status"] = status_ids[0]
