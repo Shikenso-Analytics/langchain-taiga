@@ -10,6 +10,7 @@ import json
 import random
 import re
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 import requests
@@ -442,12 +443,42 @@ def test_reading_custom_attributes_counts_against_the_deadline(taiga, clock, mon
     assert out["partial_match_refs"] == [9, 8]
 
 
+def test_the_query_is_not_parsed_after_the_deadline(taiga, clock, monkeypatch):
+    taiga(_rows(3))
+    monkeypatch.setattr(taiga_tools, "list_all_tags", lambda slug: clock.__setitem__(0, clock[0] + 200) or [])
+
+    _assert_incomplete(_search(query="open ones"), 504)  # _LLMMustNotRun would answer "Query parsing failed"
+
+
+@pytest.mark.parametrize("key", ["id", "subject", "created_date", "tags"])
+def test_a_row_that_cannot_be_compared_is_an_error(taiga, key):
+    """Two rows with ``id: null`` would be one row seen twice, and a row without tags has no wanted tag."""
+    server = taiga([Row(1)])
+    row = server.get("issues").json()[0]
+    row.update({key: None}) if key != "tags" else row.pop(key)
+    server.before_request = lambda number: FakeResponse([row], 200, {"x-paginated": "true"})
+
+    _assert_incomplete(_search(), 502)
+
+
+def test_a_row_without_status_or_people_is_a_normal_row(taiga):
+    taiga([Row(1, status=None, owner=None, assigned_to=None)])
+
+    assert _refs(_search()) == [1]
+
+
 @pytest.mark.parametrize("asked", [{"owner": "bob"}, {"assigned_to": "bob"}, {"status_names": ["ongoing"]}])
 def test_no_lookup_starts_after_the_deadline(taiga, clock, monkeypatch, asked):
     """Each may ask the language model, and a client that has left does not need the answer."""
     taiga(_rows(3))
     _patch_llm(monkeypatch, asked)
-    monkeypatch.setattr(taiga_tools, "list_all_tags", lambda slug: clock.__setitem__(0, clock[0] + 200) or [])
+    answer = taiga_tools.small_llm.invoke(None)
+    monkeypatch.setattr(taiga_tools, "small_llm", SimpleNamespace(invoke=lambda _: late(answer)))
+
+    def late(value):
+        clock[0] += 200
+        return value
+
     for name in ("find_users", "find_status_ids"):
         monkeypatch.setattr(taiga_tools, name, lambda *a, **kw: pytest.fail("asked although the time is up"))
 

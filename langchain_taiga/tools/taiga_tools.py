@@ -1433,8 +1433,18 @@ def _check_search_deadline() -> None:
 # test_postgres_always_finds_the_row_the_narrowing_words_came_from.
 _NARROWING_WORD = re.compile(r"[0-9A-Za-z](?:[0-9A-Za-z_./:,;()\-]{0,198}[0-9A-Za-z])?")
 
-#: Without these a row cannot be compared, and would drop out as if it did not match.
-_ROW_KEYS = {"id", "ref", "subject", "status", "created_date"}
+#: Every list row has these. Without one it could not be compared, and would drop out as if it did
+#: not match. ``status``, ``ref`` and the people may be null.
+_ROW_KEYS = {"id", "ref", "subject", "status", "created_date", "tags", "owner", "assigned_to"}
+
+
+def _is_row(row: Any) -> bool:
+    return (
+        isinstance(row, dict)
+        and _ROW_KEYS <= row.keys()
+        and None not in (row["id"], row["subject"], row["created_date"])
+    )
+
 
 
 def _narrowing_words(subject: str) -> Optional[str]:
@@ -1476,7 +1486,7 @@ def _fetch_entity_page(project: Any, norm_type: str, params: Dict[str, Any]) -> 
             rows = response.json()
             if not isinstance(rows, list) or "x-paginated" not in response.headers:
                 raise ValueError("Taiga's answer is not a page of a list")
-            if not all(isinstance(row, dict) and _ROW_KEYS <= row.keys() for row in rows):
+            if not all(map(_is_row, rows)):
                 raise ValueError("a row lacks one of the fields every row has")
             return manager.parse_list(rows), bool(response.headers.get("X-Pagination-Next"))
         except Exception as exc:
@@ -1498,7 +1508,8 @@ def _entity_rows(project: Any, norm_type: str, filters: Dict[str, Any]) -> Itera
 
     Page numbers are left for what has no date to go by: tickets of one moment that fill a page, and
     epics, which Taiga cannot sort. There the page before is read again after each page, and with it
-    whatever moved onto it.
+    whatever moved onto it. That leaves one gap: a ticket that goes and comes back between two
+    requests can hide another one, on a project with more than a page of epics or of such tickets.
     """
     rows, more = _fetch_entity_page(project, norm_type, filters)
     yield from ((row, not more and row is rows[-1]) for row in rows)
@@ -2142,6 +2153,7 @@ Example response for "issues created by john_doe":
 
 IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint", "laufender Sprint", or similar, use the current sprint name shown above as the milestone value.
 """
+        _check_search_deadline()
         try:
             response = small_llm.invoke([HumanMessage(content=prompt)])
             content = str(response.content)
