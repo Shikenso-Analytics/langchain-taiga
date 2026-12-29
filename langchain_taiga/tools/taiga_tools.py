@@ -172,7 +172,7 @@ MAX_INLINE_ATTACHMENT_BYTES = int(os.getenv("TAIGA_MAX_INLINE_ATTACHMENT_BYTES",
 # extracts it with a regex), so neither precondition holds.
 if OPENAI_API_KEY:
     # Answers take one or two seconds. Without a timeout a silent provider holds the call for good.
-    small_llm = ChatOpenAI(model=os.getenv("TAIGA_SMALL_LLM_MODEL", "gpt-5.6-luna"), timeout=30)
+    small_llm = ChatOpenAI(model=os.getenv("TAIGA_SMALL_LLM_MODEL", "gpt-5.6-luna"), timeout=30, max_retries=1)
 else:
     small_llm = ChatOllama(model="llama3.2:3b")
 
@@ -713,10 +713,14 @@ Query: {query}
 Return ONLY a JSON list of numeric IDs (e.g. [13, 14]) with no extra formatting.
 """
 
-    # Not caught: ``[]`` means "nothing by that name", and the callers cache it for a day. A model
-    # that is down for a moment would make a real status unknown until tomorrow.
+    # A failure is raised, not ``[]``: that means "nothing by that name", and the callers cache it for
+    # a day. A model that is down for a moment would make a real status unknown until tomorrow.
     response = small_llm.invoke([HumanMessage(content=prompt)])
-    return json.loads(response.content.strip())
+    ids = json.loads(response.content.strip())
+    known = {str(item.id): item.id for item in items}  # by text, since models like to quote numbers
+    if not isinstance(ids, list) or any(str(item_id) not in known for item_id in ids):
+        raise ValueError(f"the language model did not answer with {attribute_type} ids of this project")
+    return [known[str(item_id)] for item_id in ids]
 
 
 @cached(cache=find_issue_type_cache, key=_user_scoped_key, lock=_cache_lock)
@@ -1424,9 +1428,13 @@ def _check_search_deadline() -> None:
         raise _SearchIncomplete(f"it reached its time limit of {TAIGA_SEARCH_DEADLINE:.0f} s", 504)
 
 
-# A word that Postgres cuts up the same way in a query and in the middle of a text. Found by
-# fuzzing, so widen it only with test_postgres_always_finds_the_row_the_narrowing_words_came_from.
-_NARROWING_WORD = re.compile(r"[0-9A-Za-z][0-9A-Za-z_./:,;()\-]{0,199}")
+# A word that Postgres cuts up the same way in a query and in the middle of a text, whatever stands
+# next to it, hence a letter or digit at both ends. Found by fuzzing, so widen it only with
+# test_postgres_always_finds_the_row_the_narrowing_words_came_from.
+_NARROWING_WORD = re.compile(r"[0-9A-Za-z](?:[0-9A-Za-z_./:,;()\-]{0,198}[0-9A-Za-z])?")
+
+#: Without these a row cannot be compared, and would drop out as if it did not match.
+_ROW_KEYS = {"id", "ref", "subject", "status", "created_date"}
 
 
 def _narrowing_words(subject: str) -> Optional[str]:
@@ -1468,6 +1476,8 @@ def _fetch_entity_page(project: Any, norm_type: str, params: Dict[str, Any]) -> 
             rows = response.json()
             if not isinstance(rows, list) or "x-paginated" not in response.headers:
                 raise ValueError("Taiga's answer is not a page of a list")
+            if not all(isinstance(row, dict) and _ROW_KEYS <= row.keys() for row in rows):
+                raise ValueError("a row lacks one of the fields every row has")
             return manager.parse_list(rows), bool(response.headers.get("X-Pagination-Next"))
         except Exception as exc:
             code = _taiga_error_code(exc, 502)
@@ -1485,7 +1495,10 @@ def _entity_rows(project: Any, norm_type: str, filters: Dict[str, Any]) -> Itera
     newest first, because page numbers lose rows: when a ticket on a page already read is deleted or
     leaves the filter, all later ones move up and the first of the next page is never seen. A date
     does not move, so a row that is there and matches during the whole search is always returned.
-    Epics cannot be sorted and keep page numbers.
+
+    Page numbers are left for what has no date to go by: tickets of one moment that fill a page, and
+    epics, which Taiga cannot sort. There the page before is read again after each page, and with it
+    whatever moved onto it.
     """
     rows, more = _fetch_entity_page(project, norm_type, filters)
     yield from ((row, not more and row is rows[-1]) for row in rows)
@@ -1493,21 +1506,24 @@ def _entity_rows(project: Any, norm_type: str, filters: Dict[str, Any]) -> Itera
     seen = {row.id for row in rows}
     by_date = norm_type != "epic"
     walk = {**filters, "order_by": "-created_date"} if by_date else dict(filters)
+    bound: Optional[datetime] = None
     page = 1 if by_date else 2
     while more:
         rows, more = _fetch_entity_page(project, norm_type, {**walk, "page": page})
+        moved_up = _fetch_entity_page(project, norm_type, {**walk, "page": page - 1})[0] if page > 1 else []
         page += 1
         if by_date and rows:
-            until = _just_after_last_created(rows)
-            if until != walk.get("created_date__lte"):  # else: a full page of one moment, turn it
-                walk["created_date__lte"], page = until, 1
-        new = [row for row in rows if row.id not in seen]
+            next_bound = _just_after_last_created(rows)
+            if bound is None or next_bound < bound:  # else: a full page of one moment, turn it
+                bound, page = next_bound, 1
+                walk["created_date__lt"] = bound.isoformat()
+        new = list({row.id: row for row in moved_up + rows if row.id not in seen}.values())
         seen.update(row.id for row in new)
         yield from ((row, not more and row is new[-1]) for row in new)
 
 
-def _just_after_last_created(rows: List[Any]) -> str:
-    """The bound for the page behind ``rows``, which must be sorted newest first.
+def _just_after_last_created(rows: List[Any]) -> datetime:
+    """The bound below which the page behind ``rows`` begins; ``rows`` must be sorted newest first.
 
     One millisecond late: Taiga cuts ``created_date`` to milliseconds when it prints it and compares
     in microseconds, so the printed date would leave out the row it came from.
@@ -1515,7 +1531,7 @@ def _just_after_last_created(rows: List[Any]) -> str:
     created = [_coerce_to_aware_datetime(row.created_date) for row in rows]
     if None in created or any(later < earlier for later, earlier in zip(created, created[1:])):
         raise _SearchIncomplete("Taiga did not sort the list by creation date", 502)
-    return (created[-1] + timedelta(milliseconds=1)).isoformat()
+    return created[-1] + timedelta(milliseconds=1)
 
 
 @tool(parse_docstring=True)
@@ -2174,6 +2190,7 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             # a guard the whole tool call raises instead of returning the
             # structured error every other lookup failure gets. The
             # query-parsing call above is wrapped for exactly this reason.
+            _check_search_deadline()
             try:
                 owner_matches = find_users(project_slug, owner_query)
             except Exception as e:
@@ -2210,6 +2227,7 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
             # by containment ("51" also resolving 151).
             assigned_to_ids = [int(assignee_query)]
         else:
+            _check_search_deadline()
             try:
                 assignee_matches = find_users(project_slug, assignee_query)
             except Exception as e:
@@ -2251,6 +2269,7 @@ IMPORTANT: When the user says "current sprint", "aktueller Sprint", "this sprint
     if isinstance(requested_status_names, list):
         resolved_status_ids: List[int] = []
         for status_name in requested_status_names:
+            _check_search_deadline()
             try:
                 found = find_status_ids(project_slug, norm_type, status_name)
             except Exception as e:

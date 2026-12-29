@@ -13,10 +13,12 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 import requests
+from langchain_core.messages import AIMessage
 from taiga.exceptions import TaigaRestException
 
 from langchain_taiga.tools import taiga_tools
 from langchain_taiga.tools.taiga_tools import search_entities_tool
+from tests.unit_tests import fake_taiga_lists
 from tests.unit_tests.fake_taiga_lists import FakeResponse, FakeTaigaLists, Row
 from tests.unit_tests.test_search_entities_tool import (  # noqa: F401 - fake_search_env is a fixture
     _FakeProject,
@@ -89,7 +91,10 @@ def test_an_exact_subject_is_one_narrow_request(taiga):
         ("foo..\u00a0bar", None),
         ("Größe prüfen", None),
         ("--- ()", None),
-        ("[api] fix: upload (again)", '"fix:" "upload"'),
+        ("[api] fix: upload (again)", '"upload"'),
+        # What follows a stop is read differently before a blank and before a no-break space, and
+        # the subject is compared without the blanks around it.
+        ("dir/..", None),
         # Postgres drops very long words.
         ("x" * 201, None),
         ("x" * 201 + " end", '"end"'),
@@ -124,13 +129,14 @@ def test_postgres_always_finds_the_row_the_narrowing_words_came_from(pg_dsn):  #
     rng = random.Random(7)
     cases = []
     while len(cases) < 20_000:
-        subject = "".join(rng.choices(_NASTY, k=rng.randint(1, 10))).strip()
+        stored = "".join(rng.choices(_NASTY, k=rng.randint(1, 10)))  # may begin and end with any blank
+        subject = stored.strip()
         words = taiga_tools._narrowing_words(subject) if subject else None
         if words:
             # What Taiga's to_tsquery makes of double-quoted words.
             tsquery = " & ".join(f"'{word}'" for word in re.findall(r'"([^"]+)"', words))
             behind = "".join(rng.choices(_NASTY, k=rng.randint(0, 12)))
-            cases.append((subject, f"{subject} tag 12 {behind}", tsquery))
+            cases.append((stored, f"{stored} tag 12 {behind}", tsquery))
 
     async def missed():
         connection = await asyncpg.connect(pg_dsn)
@@ -197,6 +203,24 @@ def test_rows_that_leave_during_the_search_push_no_other_row_out(taiga, entity_t
     assert survivors <= set(_refs(out))
 
 
+@pytest.mark.parametrize("entity_type", ["issue", "epic"])
+def test_page_numbers_lose_no_row_either(taiga, entity_type):
+    """Tickets of one moment, and epics always, can only be read by page number."""
+    rows = [Row(ref, created=START) for ref in range(60, 0, -1)]
+    server = taiga(rows, max_page_size=10)
+
+    def close_one(number):
+        if number % 3 == 0:
+            del rows[0]
+
+    server.before_request = close_one
+    out = _search(entity_type=entity_type)
+
+    survivors = {row.ref for row in rows}
+    assert len(survivors) < 60
+    assert survivors <= set(_refs(out))
+
+
 def test_control_page_numbers_would_lose_a_row(taiga):
     """The fake really has the fault the test above is about."""
     rows = _rows(30)
@@ -236,6 +260,59 @@ def test_more_rows_than_a_page_with_one_creation_date(taiga):
     assert len(set(_refs(_search()))) == 40
 
 
+@pytest.mark.parametrize("entity_type", ["issue", "epic"])
+def test_no_ticket_is_lost_on_a_list_that_changes_all_the_time(taiga, entity_type):
+    """Random lists, from sparse to many tickets per moment, with a ticket gone or added before each
+    request. What was there from start to end is found, or the answer says that it is incomplete.
+
+    Pages of 5 and more: a row read by page number can move past the second look only when a whole
+    page of tickets leaves within three requests, which takes a thousand of them at the real size."""
+    complete = 0
+    for seed in range(300):
+        rng = random.Random(seed)
+        spread = rng.choice([1, 20, 1_000, 100_000])  # microseconds from the first ticket to the last
+        rows = [Row(ref, created=START + timedelta(microseconds=rng.randrange(spread))) for ref in range(1, 61)]
+        rows.sort(key=lambda row: (row.created_date, row.ref), reverse=True)
+        stay = {row.ref for row in rows}
+        server = taiga(rows, max_page_size=rng.randint(5, 15))
+
+        def change(number, rows=rows, rng=rng, stay=stay):
+            if number > 500:
+                pytest.fail("running in circles")
+            if number > 1 and rows and rng.random() < 0.5:
+                stay.discard(rows.pop(rng.randrange(len(rows))).ref)
+            elif spread > 1_000 and entity_type != "epic":  # new tickets are the newest
+                rows.insert(0, Row(1000 + number, created=START + timedelta(days=1, seconds=number)))
+
+        server.before_request = change
+        out = _search(entity_type=entity_type)
+
+        if not out.get("incomplete"):
+            complete += 1
+            assert stay <= set(_refs(out)), f"seed {seed}"
+            assert len(_refs(out)) == len(set(_refs(out)))
+    assert complete > 200
+
+
+@pytest.mark.parametrize("step", [timedelta(milliseconds=1), timedelta(microseconds=100)])
+def test_full_pages_a_millisecond_apart_do_not_turn_the_walk_back(taiga, step):
+    """The bound is rounded up, so on tickets this dense the next one could lie above the last and the
+    same pages would be read until the deadline."""
+    rows = [Row(100 * group + n, created=START + step * group) for group in range(5, 0, -1) for n in range(10)]
+    server = taiga(rows, max_page_size=10)
+    server.before_request = lambda number: pytest.fail("running in circles") if number > 40 else None
+
+    assert len(set(_refs(_search()))) == 50
+
+
+def test_the_walk_also_ends_where_taiga_prints_microseconds(taiga, monkeypatch):
+    monkeypatch.setattr(fake_taiga_lists, "_as_json", lambda value: getattr(value, "isoformat", lambda: value)())
+    server = taiga(_rows(60, step=timedelta(microseconds=20)), max_page_size=10)
+    server.before_request = lambda number: pytest.fail("running in circles") if number > 40 else None
+
+    assert sorted(_refs(_search())) == list(range(1, 61))
+
+
 def test_rows_out_of_order_are_an_error_not_a_gap(taiga):
     """A server that ignores the sort would make the walk by date jump over rows."""
     rows = _rows(30)
@@ -270,9 +347,24 @@ def _assert_incomplete(out, code):
         FakeResponse({"_error_message": "gone"}, 404),
         FakeResponse({"_error_message": "odd"}, 200, {"x-paginated": "true"}),
         FakeResponse([], 200),  # no paging headers: nothing says whether more rows follow
+        FakeResponse(
+            [{"id": 1, "ref": 1, "status": 1, "created_date": "2026-01-01T00:00:00Z"}], 200, {"x-paginated": "true"}
+        ),
+        FakeResponse(["row"], 200, {"x-paginated": "true"}),
+        FakeResponse({}, 200, {"x-paginated": "true"}),
         requests.ConnectionError("reset"),
     ],
-    ids=["502", "503-json", "404", "no-list", "no-paging-headers", "connection"],
+    ids=[
+        "502",
+        "503-json",
+        "404",
+        "no-list",
+        "no-paging-headers",
+        "no-subject",
+        "no-row",
+        "empty-object",
+        "connection",
+    ],
 )
 def test_a_page_that_fails_in_the_middle_makes_the_answer_an_error(taiga, broken):
     server = taiga(_rows(40), max_page_size=10)
@@ -348,6 +440,18 @@ def test_reading_custom_attributes_counts_against_the_deadline(taiga, clock, mon
 
     _assert_incomplete(out, 504)
     assert out["partial_match_refs"] == [9, 8]
+
+
+@pytest.mark.parametrize("asked", [{"owner": "bob"}, {"assigned_to": "bob"}, {"status_names": ["ongoing"]}])
+def test_no_lookup_starts_after_the_deadline(taiga, clock, monkeypatch, asked):
+    """Each may ask the language model, and a client that has left does not need the answer."""
+    taiga(_rows(3))
+    _patch_llm(monkeypatch, asked)
+    monkeypatch.setattr(taiga_tools, "list_all_tags", lambda slug: clock.__setitem__(0, clock[0] + 200) or [])
+    for name in ("find_users", "find_status_ids"):
+        monkeypatch.setattr(taiga_tools, name, lambda *a, **kw: pytest.fail("asked although the time is up"))
+
+    _assert_incomplete(_search(query="q"), 504)
 
 
 def test_no_single_request_may_outlive_the_deadline(clock, monkeypatch):
@@ -548,6 +652,45 @@ def test_a_failed_model_call_is_not_an_unknown_status(taiga, monkeypatch):
         assert "Status lookup failed" in out["error"]
     assert len(calls) == 4
     assert server.queries == []
+
+
+@pytest.mark.parametrize(
+    "reply, refs",
+    [
+        ("[7]", [1]),
+        ('["7"]', [1]),
+        ("[7, 99]", None),
+        ('{"id": 7}', None),
+        ('["seven"]', None),
+        ("sorry", None),
+        ("[]", []),
+    ],
+)
+def test_the_models_status_ids_are_checked(taiga, monkeypatch, reply, refs):
+    """``["7"]`` was asked of Taiga as 7 and then compared as text with the 7 of each row, so every
+    ticket Taiga returned was dropped again. An id the project does not have means a broken reply."""
+
+    class _Status:
+        id, name = 7, "In progress"
+
+    class _Replies:
+        answers = [json.dumps({"status_names": ["ongoing"]}), reply]
+
+        def invoke(self, _messages):
+            return AIMessage(content=self.answers.pop(0))
+
+    taiga([Row(1, status=7), Row(2, status=8)])
+    taiga_tools.get_project("p").list_issue_statuses = lambda: [_Status]
+    taiga_tools.find_status_cache.clear()
+    monkeypatch.setattr(taiga_tools, "small_llm", _Replies())
+
+    out = _search(query="ongoing ones")
+
+    if refs is None:
+        assert "Status lookup failed" in out["error"]
+        assert reply == "sorry" or "ids of this project" in out["error"]
+    else:
+        assert _refs(out) == refs
 
 
 # -- tasks ------------------------------------------------------------------------------------------

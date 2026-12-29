@@ -119,7 +119,7 @@ class FakeTaigaLists(RequestMaker):
         created = _as_aware(row.created_date)
         if "created_date__gte" in query and created < _as_aware(query["created_date__gte"]):
             return False
-        if "created_date__lte" in query and created > _as_aware(query["created_date__lte"]):
+        if "created_date__lt" in query and created >= _as_aware(query["created_date__lt"]):
             return False
         if "q" in query:
             text = f"{row.subject} {row.ref} {getattr(row, 'description', '')}".lower().split()
