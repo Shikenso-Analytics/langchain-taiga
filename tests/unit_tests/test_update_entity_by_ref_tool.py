@@ -2,6 +2,7 @@ import json
 
 import pytest
 from langchain_core.tools import BaseTool
+from taiga.exceptions import TaigaRestException
 
 from langchain_taiga.tools import taiga_tools
 from langchain_taiga.tools.taiga_tools import update_entity_by_ref_tool
@@ -102,3 +103,29 @@ def test_update_entity_issues_scoped_patch_not_full_put(monkeypatch):
         "due_date": "2026-01-01",
     }
     assert "updated successfully" in out["message"]
+
+
+@pytest.mark.parametrize(
+    "failure, code",
+    [
+        (TimeoutError("provider timed out"), 500),
+        (TaigaRestException("issue-statuses", 403, "no permission", "GET"), 403),
+    ],
+)
+def test_a_failed_status_lookup_is_an_error_answer_and_writes_nothing(monkeypatch, failure, code):
+    def down(*_args):
+        raise failure
+
+    entity = _Entity()
+    monkeypatch.setattr(taiga_tools, "get_project", lambda slug: object())
+    monkeypatch.setattr(taiga_tools, "fetch_entity", lambda project, norm, ref: entity)
+    monkeypatch.setattr(taiga_tools, "find_status_ids", down)
+
+    out = json.loads(
+        update_entity_by_ref_tool.invoke(
+            {"project_slug": "s", "entity_ref": 5, "entity_type": "us", "status": "almost done"}
+        )
+    )
+
+    assert out == {"error": f"Status lookup failed: {failure}", "code": code}
+    assert entity.patch_kwargs is None
